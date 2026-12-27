@@ -1,0 +1,314 @@
+#include "oled.h"
+
+#define REG32(addr) (*(volatile uint32_t *)(addr))
+
+#define RCC_APB2ENR  REG32(0x40021018UL)
+#define GPIOC_BASE   0x40011000UL
+#define GPIOD_BASE   0x40011400UL
+#define GPIOG_BASE   0x40012000UL
+
+#define GPIO_CRL(b)  REG32((b) + 0x00)
+#define GPIO_CRH(b)  REG32((b) + 0x04)
+#define GPIO_ODR(b)  REG32((b) + 0x0C)
+#define GPIO_BSRR(b) REG32((b) + 0x10)
+
+#define OLED_CMD  0
+#define OLED_DATA 1
+
+/* ATK Elite V2 8080 parallel OLED pins:
+ * D0..D7 = PC0..PC7
+ * RST = PG15, WR = PG14, RD = PG13
+ * CS  = PD6,  RS = PD3
+ */
+static inline void oled_rst(int v) { GPIO_BSRR(GPIOG_BASE) = v ? (1UL << 15) : (1UL << (15 + 16)); }
+static inline void oled_wr(int v)  { GPIO_BSRR(GPIOG_BASE) = v ? (1UL << 14) : (1UL << (14 + 16)); }
+static inline void oled_rd(int v)  { GPIO_BSRR(GPIOG_BASE) = v ? (1UL << 13) : (1UL << (13 + 16)); }
+static inline void oled_cs(int v)  { GPIO_BSRR(GPIOD_BASE) = v ? (1UL << 6)  : (1UL << (6 + 16)); }
+static inline void oled_rs(int v)  { GPIO_BSRR(GPIOD_BASE) = v ? (1UL << 3)  : (1UL << (3 + 16)); }
+
+static void oled_delay(volatile uint32_t n) {
+    while (n--) {
+        __asm volatile ("nop");
+    }
+}
+
+static void oled_wr_byte(uint8_t data, uint8_t is_data) {
+    GPIO_ODR(GPIOC_BASE) = (GPIO_ODR(GPIOC_BASE) & 0xFF00UL) | data;
+    oled_rs(is_data);
+    oled_cs(0);
+    oled_wr(0);
+    __asm volatile ("nop");
+    oled_wr(1);
+    oled_cs(1);
+    oled_rs(1);
+}
+
+static void oled_set_pos(uint8_t page, uint8_t col) {
+    oled_wr_byte((uint8_t)(0xB0 + (page & 0x07)), OLED_CMD);
+    oled_wr_byte((uint8_t)(0x00 + (col & 0x0F)), OLED_CMD);
+    oled_wr_byte((uint8_t)(0x10 + ((col >> 4) & 0x0F)), OLED_CMD);
+}
+
+/* Compact 5x7 ASCII font (0x20..0x7E) */
+static const uint8_t font5x7[][5] = {
+    {0x00,0x00,0x00,0x00,0x00}, /* ' ' */
+    {0x00,0x00,0x5F,0x00,0x00}, /* '!' */
+    {0x00,0x07,0x00,0x07,0x00}, /* '"' */
+    {0x14,0x7F,0x14,0x7F,0x14}, /* '#' */
+    {0x24,0x2A,0x7F,0x2A,0x12}, /* '$' */
+    {0x23,0x13,0x08,0x64,0x62}, /* '%' */
+    {0x36,0x49,0x55,0x22,0x50}, /* '&' */
+    {0x00,0x05,0x03,0x00,0x00}, /* ''' */
+    {0x00,0x1C,0x22,0x41,0x00}, /* '(' */
+    {0x00,0x41,0x22,0x1C,0x00}, /* ')' */
+    {0x14,0x08,0x3E,0x08,0x14}, /* '*' */
+    {0x08,0x08,0x3E,0x08,0x08}, /* '+' */
+    {0x00,0x50,0x30,0x00,0x00}, /* ',' */
+    {0x08,0x08,0x08,0x08,0x08}, /* '-' */
+    {0x00,0x60,0x60,0x00,0x00}, /* '.' */
+    {0x20,0x10,0x08,0x04,0x02}, /* '/' */
+    {0x3E,0x51,0x49,0x45,0x3E}, /* '0' */
+    {0x00,0x42,0x7F,0x40,0x00}, /* '1' */
+    {0x42,0x61,0x51,0x49,0x46}, /* '2' */
+    {0x21,0x41,0x45,0x4B,0x31}, /* '3' */
+    {0x18,0x14,0x12,0x7F,0x10}, /* '4' */
+    {0x27,0x45,0x45,0x45,0x39}, /* '5' */
+    {0x3C,0x4A,0x49,0x49,0x30}, /* '6' */
+    {0x01,0x71,0x09,0x05,0x03}, /* '7' */
+    {0x36,0x49,0x49,0x49,0x36}, /* '8' */
+    {0x06,0x49,0x49,0x29,0x1E}, /* '9' */
+    {0x00,0x36,0x36,0x00,0x00}, /* ':' */
+    {0x00,0x56,0x36,0x00,0x00}, /* ';' */
+    {0x08,0x14,0x22,0x41,0x00}, /* '<' */
+    {0x14,0x14,0x14,0x14,0x14}, /* '=' */
+    {0x00,0x41,0x22,0x14,0x08}, /* '>' */
+    {0x02,0x01,0x51,0x09,0x06}, /* '?' */
+    {0x32,0x49,0x79,0x41,0x3E}, /* '@' */
+    {0x7E,0x11,0x11,0x11,0x7E}, /* 'A' */
+    {0x7F,0x49,0x49,0x49,0x36}, /* 'B' */
+    {0x3E,0x41,0x41,0x41,0x22}, /* 'C' */
+    {0x7F,0x41,0x41,0x22,0x1C}, /* 'D' */
+    {0x7F,0x49,0x49,0x49,0x41}, /* 'E' */
+    {0x7F,0x09,0x09,0x09,0x01}, /* 'F' */
+    {0x3E,0x41,0x49,0x49,0x7A}, /* 'G' */
+    {0x7F,0x08,0x08,0x08,0x7F}, /* 'H' */
+    {0x00,0x41,0x7F,0x41,0x00}, /* 'I' */
+    {0x20,0x40,0x41,0x3F,0x01}, /* 'J' */
+    {0x7F,0x08,0x14,0x22,0x41}, /* 'K' */
+    {0x7F,0x40,0x40,0x40,0x40}, /* 'L' */
+    {0x7F,0x02,0x0C,0x02,0x7F}, /* 'M' */
+    {0x7F,0x04,0x08,0x10,0x7F}, /* 'N' */
+    {0x3E,0x41,0x41,0x41,0x3E}, /* 'O' */
+    {0x7F,0x09,0x09,0x09,0x06}, /* 'P' */
+    {0x3E,0x41,0x51,0x21,0x5E}, /* 'Q' */
+    {0x7F,0x09,0x19,0x29,0x46}, /* 'R' */
+    {0x46,0x49,0x49,0x49,0x31}, /* 'S' */
+    {0x01,0x01,0x7F,0x01,0x01}, /* 'T' */
+    {0x3F,0x40,0x40,0x40,0x3F}, /* 'U' */
+    {0x1F,0x20,0x40,0x20,0x1F}, /* 'V' */
+    {0x3F,0x40,0x38,0x40,0x3F}, /* 'W' */
+    {0x63,0x14,0x08,0x14,0x63}, /* 'X' */
+    {0x07,0x08,0x70,0x08,0x07}, /* 'Y' */
+    {0x61,0x51,0x49,0x45,0x43}, /* 'Z' */
+    {0x00,0x7F,0x41,0x41,0x00}, /* '[' */
+    {0x02,0x04,0x08,0x10,0x20}, /* '\' */
+    {0x00,0x41,0x41,0x7F,0x00}, /* ']' */
+    {0x04,0x02,0x01,0x02,0x04}, /* '^' */
+    {0x40,0x40,0x40,0x40,0x40}, /* '_' */
+    {0x00,0x01,0x02,0x04,0x00}, /* '`' */
+    {0x20,0x54,0x54,0x54,0x78}, /* 'a' */
+    {0x7F,0x48,0x44,0x44,0x38}, /* 'b' */
+    {0x38,0x44,0x44,0x44,0x20}, /* 'c' */
+    {0x38,0x44,0x44,0x48,0x7F}, /* 'd' */
+    {0x38,0x54,0x54,0x54,0x18}, /* 'e' */
+    {0x08,0x7E,0x09,0x01,0x02}, /* 'f' */
+    {0x0C,0x52,0x52,0x52,0x3E}, /* 'g' */
+    {0x7F,0x08,0x04,0x04,0x78}, /* 'h' */
+    {0x00,0x44,0x7D,0x40,0x00}, /* 'i' */
+    {0x20,0x40,0x44,0x3D,0x00}, /* 'j' */
+    {0x7F,0x10,0x28,0x44,0x00}, /* 'k' */
+    {0x00,0x41,0x7F,0x40,0x00}, /* 'l' */
+    {0x7C,0x04,0x18,0x04,0x78}, /* 'm' */
+    {0x7C,0x08,0x04,0x04,0x78}, /* 'n' */
+    {0x38,0x44,0x44,0x44,0x38}, /* 'o' */
+    {0x7C,0x14,0x14,0x14,0x08}, /* 'p' */
+    {0x08,0x14,0x14,0x18,0x7C}, /* 'q' */
+    {0x7C,0x08,0x04,0x04,0x08}, /* 'r' */
+    {0x48,0x54,0x54,0x54,0x20}, /* 's' */
+    {0x04,0x3F,0x44,0x40,0x20}, /* 't' */
+    {0x3C,0x40,0x40,0x20,0x7C}, /* 'u' */
+    {0x1C,0x20,0x40,0x20,0x1C}, /* 'v' */
+    {0x3C,0x40,0x30,0x40,0x3C}, /* 'w' */
+    {0x44,0x28,0x10,0x28,0x44}, /* 'x' */
+    {0x0C,0x50,0x50,0x50,0x3C}, /* 'y' */
+    {0x44,0x64,0x54,0x4C,0x44}, /* 'z' */
+};
+
+void oled_init(void) {
+    /* Enable GPIOC (bit 4), GPIOD (bit 5), GPIOG (bit 8) */
+    RCC_APB2ENR |= (1UL << 4) | (1UL << 5) | (1UL << 8);
+
+    /* PC0..PC7 push-pull 50MHz (0x3) */
+    GPIO_CRL(GPIOC_BASE) = 0x33333333UL;
+
+    /* PD3, PD6 push-pull 50MHz */
+    uint32_t crl_d = GPIO_CRL(GPIOD_BASE);
+    crl_d &= ~((0xFUL << 12) | (0xFUL << 24));
+    crl_d |= (0x3UL << 12) | (0x3UL << 24);
+    GPIO_CRL(GPIOD_BASE) = crl_d;
+
+    /* PG13, PG14, PG15 push-pull 50MHz */
+    uint32_t crh_g = GPIO_CRH(GPIOG_BASE);
+    crh_g &= ~((0xFUL << 20) | (0xFUL << 24) | (0xFUL << 28));
+    crh_g |= (0x3UL << 20) | (0x3UL << 24) | (0x3UL << 28);
+    GPIO_CRH(GPIOG_BASE) = crh_g;
+
+    oled_wr(1);
+    oled_rd(1);
+    oled_cs(1);
+    oled_rs(1);
+
+    /* Hardware reset */
+    oled_rst(0);
+    oled_delay(40000);
+    oled_rst(1);
+    oled_delay(40000);
+
+    /* Official ATK SSD1306 init sequence */
+    oled_wr_byte(0xAE, OLED_CMD); /* Display OFF */
+    oled_wr_byte(0xD5, OLED_CMD);
+    oled_wr_byte(0x80, OLED_CMD);
+    oled_wr_byte(0xA8, OLED_CMD);
+    oled_wr_byte(0x3F, OLED_CMD);
+    oled_wr_byte(0xD3, OLED_CMD);
+    oled_wr_byte(0x00, OLED_CMD);
+    oled_wr_byte(0x40, OLED_CMD);
+    oled_wr_byte(0x8D, OLED_CMD);
+    oled_wr_byte(0x14, OLED_CMD); /* Charge pump ON */
+    oled_wr_byte(0x20, OLED_CMD);
+    oled_wr_byte(0x02, OLED_CMD); /* Page addressing mode */
+    oled_wr_byte(0xA1, OLED_CMD);
+    oled_wr_byte(0xC8, OLED_CMD);
+    oled_wr_byte(0xDA, OLED_CMD);
+    oled_wr_byte(0x12, OLED_CMD);
+    oled_wr_byte(0x81, OLED_CMD);
+    oled_wr_byte(0xEF, OLED_CMD); /* Contrast */
+    oled_wr_byte(0xD9, OLED_CMD);
+    oled_wr_byte(0xF1, OLED_CMD);
+    oled_wr_byte(0xDB, OLED_CMD);
+    oled_wr_byte(0x30, OLED_CMD);
+    oled_wr_byte(0xA4, OLED_CMD);
+    oled_wr_byte(0xA6, OLED_CMD);
+    oled_wr_byte(0xAF, OLED_CMD); /* Display ON */
+
+    oled_clear();
+}
+
+void oled_clear(void) {
+    for (uint8_t p = 0; p < 8; p++) {
+        oled_set_pos(p, 0);
+        for (uint8_t c = 0; c < 128; c++) {
+            oled_wr_byte(0x00, OLED_DATA);
+        }
+    }
+}
+
+void oled_show_str(uint8_t page, uint8_t col, const char *str) {
+    oled_set_pos(page, col);
+    uint8_t x = col;
+    while (*str && x <= 122) {
+        char ch = *str++;
+        if (ch < 0x20 || ch > 'z') ch = ' ';
+        const uint8_t *g = font5x7[ch - 0x20];
+        for (int i = 0; i < 5; i++) {
+            oled_wr_byte(g[i], OLED_DATA);
+        }
+        oled_wr_byte(0x00, OLED_DATA);
+        x += 6;
+    }
+}
+
+static char *append_str(char *p, const char *s) {
+    while (*s) *p++ = *s++;
+    return p;
+}
+
+static char *append_int(char *p, int32_t v) {
+    char tmp[12];
+    int i = 0;
+    if (v < 0) {
+        *p++ = '-';
+        v = -v;
+    }
+    if (v == 0) {
+        *p++ = '0';
+        return p;
+    }
+    while (v > 0 && i < 11) {
+        tmp[i++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    while (i > 0) *p++ = tmp[--i];
+    return p;
+}
+
+void oled_show_sensor_screen(int32_t light_pct, uint16_t light_adc,
+                             int32_t temp_x10, int32_t vdda_mv,
+                             int ir, int k0, int k1, int ku,
+                             int led0, int led1) {
+    char line[24];
+    char *p;
+
+    oled_show_str(0, 2, "STM32F103 SENSORS   ");
+    oled_show_str(1, 0, "---------------------");
+
+    /* Line 2: Light */
+    p = append_str(line, "Light:");
+    p = append_int(p, light_pct);
+    p = append_str(p, "% (");
+    p = append_int(p, light_adc);
+    p = append_str(p, ")   ");
+    *p = '\0';
+    oled_show_str(2, 0, line);
+
+    /* Line 3: Temp */
+    p = append_str(line, "Temp : ");
+    p = append_int(p, temp_x10 / 10);
+    *p++ = '.';
+    int32_t frac = temp_x10 % 10;
+    if (frac < 0) frac = -frac;
+    p = append_int(p, frac);
+    p = append_str(p, " C      ");
+    *p = '\0';
+    oled_show_str(3, 0, line);
+
+    /* Line 4: VDDA */
+    p = append_str(line, "VDDA : ");
+    p = append_int(p, vdda_mv);
+    p = append_str(p, " mV    ");
+    *p = '\0';
+    oled_show_str(4, 0, line);
+
+    /* Line 5: IR & Keys */
+    p = append_str(line, "IR:");
+    p = append_int(p, ir);
+    p = append_str(p, " K0:");
+    p = append_int(p, k0);
+    p = append_str(p, " K1:");
+    p = append_int(p, k1);
+    p = append_str(p, " UP:");
+    p = append_int(p, ku);
+    *p = '\0';
+    oled_show_str(5, 0, line);
+
+    /* Line 6: LEDs */
+    p = append_str(line, "LED0:");
+    p = append_int(p, led0);
+    p = append_str(p, "  LED1:");
+    p = append_int(p, led1);
+    p = append_str(p, "     ");
+    *p = '\0';
+    oled_show_str(6, 0, line);
+
+    oled_show_str(7, 0, "COM4 115200 LIVE     ");
+}
