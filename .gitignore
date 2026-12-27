@@ -1,0 +1,17 @@
+# Build artifacts
+firmware/build/
+*.elf
+*.bin
+*.hex
+*.o
+*.d
+
+# Python & logs
+__pycache__/
+*.pyc
+logs/sensor_log_*.md
+
+# IDE metadata
+.metadata/
+.settings/
+*.launch
